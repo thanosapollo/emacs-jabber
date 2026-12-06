@@ -84,14 +84,14 @@
 
           omemoModule = mkOmemoModule {
             pname = "emacs-jabber-omemo-module";
-            crypto = "mbedtls";
-            buildInputs = [ pkgs.mbedtls ];
-          };
-
-          omemoModuleOpenssl = mkOmemoModule {
-            pname = "emacs-jabber-omemo-module-openssl";
             crypto = "openssl";
             buildInputs = [ pkgs.openssl ];
+          };
+
+          omemoModuleMbedtls = mkOmemoModule {
+            pname = "emacs-jabber-omemo-module-mbedtls";
+            crypto = "mbedtls";
+            buildInputs = [ pkgs.mbedtls ];
           };
 
           # Recursive Make and the matrix runner use their own job variables.
@@ -105,7 +105,7 @@
 
           # Run a Makefile test target in a sandbox that mirrors a
           # buildd: clean HOME/XDG, the module built from source.
-          mkTests = { pname, target, cryptoBuildInputs ? [ pkgs.mbedtls ], extraMakeFlags ? "" }: pkgs.stdenv.mkDerivation {
+          mkTests = { pname, target, cryptoBuildInputs ? [ pkgs.openssl ], extraMakeFlags ? "" }: pkgs.stdenv.mkDerivation {
             inherit pname;
             version = "git";
             src = source;
@@ -141,25 +141,25 @@
             '';
           };
         in {
-          inherit emacs emacsWithPackages keymapPopup omemoModule omemoModuleOpenssl source;
+          inherit emacs emacsWithPackages keymapPopup omemoModule omemoModuleMbedtls source;
           compiler = mkTests { pname = "emacs-jabber-compiler"; target = "do-lint-byte-comp do-lint-native-comp lint-package-lint"; };
           nativeCheck = mkTests {
             pname = "emacs-jabber-native-check";
             target = "do-native-check";
           };
-          nativeCheckOpenssl = mkTests {
-            pname = "emacs-jabber-native-check-openssl";
+          nativeCheckMbedtls = mkTests {
+            pname = "emacs-jabber-native-check-mbedtls";
             target = "do-native-check";
-            cryptoBuildInputs = [ pkgs.openssl ];
-            extraMakeFlags = "CRYPTO=openssl";
+            cryptoBuildInputs = [ pkgs.mbedtls ];
+            extraMakeFlags = "CRYPTO=mbedtls";
           };
           # Per-file: one Emacs per test file (fast, good isolation).
           tests = mkTests { pname = "emacs-jabber-tests"; target = "test"; };
-          testsOpenssl = mkTests {
-            pname = "emacs-jabber-tests-openssl";
+          testsMbedtls = mkTests {
+            pname = "emacs-jabber-tests-mbedtls";
             target = "test";
-            cryptoBuildInputs = [ pkgs.openssl ];
-            extraMakeFlags = ''CRYPTO=openssl TESTS="tests/jabber-test-omemo-admission.el tests/jabber-test-omemo-message.el tests/jabber-test-omemo-module.el tests/jabber-test-omemo-own-list.el tests/jabber-test-omemo-protocol.el tests/jabber-test-omemo-store.el tests/jabber-test-omemo-trust.el tests/jabber-test-chat.el tests/jabber-test-httpupload.el"'';
+            cryptoBuildInputs = [ pkgs.mbedtls ];
+            extraMakeFlags = ''CRYPTO=mbedtls TESTS="tests/jabber-test-omemo-admission.el tests/jabber-test-omemo-message.el tests/jabber-test-omemo-module.el tests/jabber-test-omemo-own-list.el tests/jabber-test-omemo-protocol.el tests/jabber-test-omemo-store.el tests/jabber-test-omemo-trust.el tests/jabber-test-chat.el tests/jabber-test-httpupload.el"'';
           };
           # Combined: every file in one Emacs, suite run twice -- mirrors
           # dh_elpa_test and catches cross-test state pollution.
@@ -192,15 +192,15 @@
         let jabber = mkJabber system;
         in {
           omemo-module = jabber.full.omemoModule;
-          omemo-module-openssl = jabber.full.omemoModuleOpenssl;
+          omemo-module-mbedtls = jabber.full.omemoModuleMbedtls;
           native-check = jabber.full.nativeCheck;
-          native-check-openssl = jabber.full.nativeCheckOpenssl;
+          native-check-mbedtls = jabber.full.nativeCheckMbedtls;
           compiler = jabber.full.compiler;
-          # Test matrix: {full, nox, 29.1, openssl} x {per-file, combined-twice}.
+          # Test matrix: {full, nox, 29.1, mbedtls} x {per-file, combined-twice}.
           test = jabber.full.tests;
           test-nox = jabber.nox.tests;
           test-minimum = jabber.minimum.tests;
-          test-omemo-openssl = jabber.full.testsOpenssl;
+          test-omemo-mbedtls = jabber.full.testsMbedtls;
           test-oneshot = jabber.full.testsOneshot;
           test-oneshot-nox = jabber.nox.testsOneshot;
         });
@@ -224,9 +224,8 @@
             shellHook = ''
               export EMACS_CMD=emacs
               export CFLAGS="-I${jabber.full.emacs}/include''${CFLAGS:+ $CFLAGS}"
-              # The module is loaded by Emacs outside this shell, after
-              # its store paths may have been garbage-collected.
-              export MBED_STATIC=1
+              # For a module loaded outside this shell across GC, use
+              # `nix build .#omemo-module` or `make module CRYPTO=mbedtls MBED_STATIC=1`.
             '';
           };
         });

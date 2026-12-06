@@ -36,7 +36,8 @@ git -C /build/packaging checkout -q --detach FETCH_HEAD
 cp -a /build/packaging/debian /build/source/
 
 cd /build/source
-dpkg-buildpackage --build=binary --no-sign
+# Pinned Debian packaging still declares Build-Depends: libmbedtls-dev.
+CRYPTO=mbedtls dpkg-buildpackage --build=binary --no-sign
 rm -f lisp/jabber-autoloads.el
 apt-get install -y /build/*.deb
 dh_elpa_test --autopkgtest

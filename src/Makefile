@@ -15,8 +15,8 @@ ifeq ($(UNAME),OpenBSD)
 LDLIBS += -lc
 endif
 
-# CRYPTO selects the picomemo crypto backend: mbedtls (default) or openssl.
-CRYPTO ?= mbedtls
+# CRYPTO selects the picomemo crypto backend: openssl (default) or mbedtls.
+CRYPTO ?= openssl
 ifeq ($(filter $(CRYPTO),mbedtls openssl),)
 $(error Unsupported CRYPTO=$(CRYPTO): use mbedtls or openssl)
 endif
@@ -45,9 +45,23 @@ endif
 MBED_FLAGS ?= $(shell $(MBED_CHECK) && pkg-config --cflags --libs mbedcrypto 2>/dev/null)
 
 OPENSSL_MIN_VERSION = 3.0.0
-OPENSSL_CHECK = pkg-config --atleast-version=$(OPENSSL_MIN_VERSION) libcrypto 2>/dev/null
+# OpenBSD's base libcrypto.pc is LibreSSL 2.0.0; its OpenSSL 3 ports install
+# versioned libecrypto3x.pc files in a private libdir needing an RPATH.
+ifeq ($(UNAME),OpenBSD)
+OPENSSL_PKG_AUTO = $(shell pkg-config --list-all 2>/dev/null \
+	| awk '/^libecrypto[0-9]+[[:space:]]/ { n = substr($$1, 11) + 0; if (n > best) { best = n; pkg = $$1 } } END { if (pkg) print pkg }')
+OPENSSL_PKG ?= $(if $(OPENSSL_PKG_AUTO),$(OPENSSL_PKG_AUTO),libcrypto)
+OPENSSL_CHECK = pkg-config --atleast-version=$(OPENSSL_MIN_VERSION) $(OPENSSL_PKG) 2>/dev/null
 # OpenSSL 3.0+ is required both for EVP_MAC/EVP_KDF APIs and GPLv3 license compatibility.
-OPENSSL_FLAGS ?= $(shell $(OPENSSL_CHECK) && pkg-config --cflags --libs libcrypto 2>/dev/null)
+OPENSSL_FLAGS ?= $(shell $(OPENSSL_CHECK) && \
+	libdir=$$(pkg-config --variable=libdir $(OPENSSL_PKG) 2>/dev/null) && \
+	printf '%s%s\n' "$$(pkg-config --cflags --libs $(OPENSSL_PKG) 2>/dev/null)" "$${libdir:+ -Wl,-rpath,$$libdir}")
+else
+OPENSSL_PKG ?= libcrypto
+OPENSSL_CHECK = pkg-config --atleast-version=$(OPENSSL_MIN_VERSION) $(OPENSSL_PKG) 2>/dev/null
+# OpenSSL 3.0+ is required both for EVP_MAC/EVP_KDF APIs and GPLv3 license compatibility.
+OPENSSL_FLAGS ?= $(shell $(OPENSSL_CHECK) && pkg-config --cflags --libs $(OPENSSL_PKG) 2>/dev/null)
+endif
 
 ifeq ($(CRYPTO),openssl)
 CRYPTO_DRIVER = picomemo/openssl.c
@@ -80,7 +94,7 @@ ifeq ($(CRYPTO_FLAGS),)
 ifeq ($(CRYPTO),mbedtls)
 	$(error libmbedcrypto >= $(MBED_MIN_VERSION) not found$(if $(MBED_STATIC), (MBED_STATIC needs libmbedcrypto.a)). Install libmbedtls-dev or set CRYPTO_FLAGS manually)
 else
-	$(error OpenSSL libcrypto >= $(OPENSSL_MIN_VERSION) not found. Install libssl-dev (>= 3.0) or set CRYPTO_FLAGS manually)
+	$(error OpenSSL libcrypto >= $(OPENSSL_MIN_VERSION) not found. Install libssl-dev (>= 3.0), pass CRYPTO=mbedtls, or set CRYPTO_FLAGS manually)
 endif
 endif
 	$(CC) $(CFLAGS) $(CRYPTO_CPPFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(CRYPTO_FLAGS) $(LDLIBS)
@@ -120,6 +134,7 @@ check-random: $(RANDOM_TESTS)
 check: $(TEST_TARGET) check-random
 	./$(TEST_TARGET) encrypt
 	./$(TEST_TARGET) store
+	./$(TEST_TARGET) gcm16
 
 .PHONY: check check-random
 
