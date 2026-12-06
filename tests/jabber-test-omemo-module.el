@@ -7,6 +7,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'hex-util)
 (require 'jabber-omemo-core)
 
 ;; The C module signals `jabber-omemo-error' but doesn't register it
@@ -253,9 +254,23 @@
     (dolist (bad-key (list (substring key 1) (concat key "x")))
       (should-error (jabber-omemo--decrypt-message bad-key iv ciphertext)
                     :type 'jabber-omemo-error))
-    (dolist (bad-iv (list (substring iv 1) (concat iv "x")))
+    (dolist (bad-iv (list (substring iv 1) (concat iv "x")
+                          (make-string 15 ?a) (make-string 17 ?a)))
       (should-error (jabber-omemo--decrypt-message key bad-iv ciphertext)
                     :type 'jabber-omemo-error))))
+
+(ert-deftest jabber-test-omemo-module-decrypt-16-byte-iv ()
+  "Message decryption supports legacy 16-byte IVs and rejects tampered tags."
+  (let* ((key (decode-hex-string
+               "000102030405060708090a0b0c0d0e0f676e60fcada69803ba4cad7036805236"))
+         (iv (decode-hex-string "101112131415161718191a1b1c1d1e1f"))
+         (ct (decode-hex-string "a9fb90d71ecb04b9e035a1fbd54a0fbe83"))
+         (bad-key (concat (substring key 0 31)
+                          (unibyte-string (logxor 1 (aref key 31))))))
+    (should (equal (jabber-omemo--decrypt-message key iv ct)
+                   "legacy 16-byte iv"))
+    (should-error (jabber-omemo--decrypt-message bad-key iv ct)
+                  :type 'jabber-omemo-error)))
 
 (ert-deftest jabber-test-omemo-module-decrypt-wrong-key-signals-error ()
   "Decrypting with a wrong key signals jabber-omemo-error."

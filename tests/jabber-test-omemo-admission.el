@@ -130,7 +130,7 @@
                  (candidate (jabber-test-omemo-admission--initiate
                              (if (memq kind '(same-key same-key-heartbeat)) a other) b))
                  (wire (jabber-test-omemo-admission--wire
-                        candidate "replacement" (if (memq kind '(heartbeat same-key-heartbeat)) 53 1)))
+                        candidate "replacement" (if (memq kind '(heartbeat same-key-heartbeat)) 54 1)))
                  (reject (memq kind '(changed heartbeat corrupt)))
                  outcome)
             (when (eq kind 'corrupt)
@@ -558,7 +558,7 @@ Cover each kind of in-memory state a result transaction changes."
                          (jabber-omemo--save-session jc "friend@example.com" 7 receiver)
                          (jabber-test-omemo-admission--stanza
                           (jabber-test-omemo-admission--wire
-                           sender "regular" (if (eq kind 'heartbeat) 53 1))
+                           sender "regular" (if (eq kind 'heartbeat) 54 1))
                           "r")))
                       ('echo (jabber-test-omemo-admission--echo-wire
                               jc (make-string 4096 ?x)))

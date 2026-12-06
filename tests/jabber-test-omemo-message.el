@@ -128,6 +128,16 @@ Clears OMEMO in-memory caches and tears down on exit."
          (jabber-omemo--decrypt-stanza 'jc '(message ()) short-iv)
          :type 'jabber-omemo-error)
         (should-not ratchet-touched))))
+  (let ((iv16 (jabber-omemo--parse-encrypted
+               `(message ()
+                         (encrypted ((xmlns . "eu.siacs.conversations.axolotl"))
+                                    (header ((sid . "1"))
+                                            (iv () ,(base64-encode-string
+                                                     (make-string 16 ?a) t)))
+                                    (payload () ,(base64-encode-string "ct" t)))))))
+    (should iv16)
+    (should-not (plist-get iv16 :error))
+    (should (= 16 (length (plist-get iv16 :iv)))))
   (let ((bad-payload
          (jabber-omemo--parse-encrypted
           `(message ()
@@ -1484,7 +1494,7 @@ ROTATED-VAR is bound to non-nil when a rotation was performed."
 
 (ert-deftest jabber-test-omemo-message-decrypt-stanza-persists-heartbeat ()
   "decrypt-stanza persists the post-heartbeat session before sending it.
-After nr reaches 53, reloading the stored blob and calling
+After nr exceeds 53, reloading the stored blob and calling
 `jabber-omemo-heartbeat' again must return nil.  The in-memory
 session and the database blob must serialize identically."
   (jabber-test-omemo-message-with-db
@@ -1516,7 +1526,7 @@ session and the database blob must serialize identically."
                  #'ignore)
                 ((symbol-function 'jabber-omemo--send-heartbeat)
                  (lambda (&rest _) (cl-incf sent))))
-        (dotimes (i 53)
+        (dotimes (i 54)
           (let* ((enc (jabber-omemo-encrypt-message
                        (encode-coding-string (format "m%d" i) 'utf-8)))
                  (encrypted-key (jabber-omemo-encrypt-key
@@ -1542,6 +1552,58 @@ session and the database blob must serialize identically."
              (reloaded (jabber-omemo-deserialize-session blob)))
         (should (equal (jabber-omemo-serialize-session live) blob))
         (should-not (jabber-omemo-heartbeat reloaded bob-store))))))
+
+(ert-deftest jabber-test-omemo-message-decrypt-stanza-16-byte-iv ()
+  "End-to-end stanza decryption handles legacy 16-byte IV payloads."
+  (jabber-test-omemo-message-with-db
+    (let* ((alice-store (jabber-omemo-deserialize-store
+                         (jabber-omemo-setup-store)))
+           (bob-store (jabber-omemo-deserialize-store
+                       (jabber-omemo-setup-store)))
+           (account "bob@example.com")
+           (peer "alice@example.com")
+           (our-did 42)
+           (peer-did 99)
+           (bundle (jabber-omemo-get-bundle bob-store))
+           (pk (car (plist-get bundle :pre-keys)))
+           (alice-session
+            (jabber-omemo-initiate-session
+             alice-store
+             (plist-get bundle :signature)
+             (plist-get bundle :signed-pre-key)
+             (plist-get bundle :identity-key)
+             (cdr pk)
+             (plist-get bundle :signed-pre-key-id)
+             (car pk)))
+           (key (decode-hex-string
+                 "000102030405060708090a0b0c0d0e0f676e60fcada69803ba4cad7036805236"))
+           (iv (decode-hex-string "101112131415161718191a1b1c1d1e1f"))
+           (ct (decode-hex-string "a9fb90d71ecb04b9e035a1fbd54a0fbe83"))
+           (wrapped (jabber-omemo-encrypt-key alice-session key))
+           (stanza
+            `(message ((from . ,(concat peer "/legacy"))
+                       (type . "chat"))
+                      (encrypted ((xmlns . ,jabber-omemo-xmlns))
+                                 (header ((sid . ,(number-to-string peer-did)))
+                                         (key ((rid . ,(number-to-string our-did))
+                                               ,@(when (plist-get wrapped :pre-key-p)
+                                                   '((prekey . "true"))))
+                                              ,(base64-encode-string
+                                                (plist-get wrapped :data) t))
+                                         (iv () ,(base64-encode-string iv t)))
+                                 (payload () ,(base64-encode-string ct t)))))
+           (parsed (jabber-omemo--parse-encrypted stanza)))
+      (should parsed)
+      (should-not (plist-get parsed :error))
+      (puthash account bob-store jabber-omemo--stores)
+      (puthash account our-did jabber-omemo--device-ids)
+      (cl-letf (((symbol-function 'jabber-connection-bare-jid)
+                 (lambda (_jc) account))
+                ((symbol-function 'jabber-omemo--note-consumed-prekey)
+                 #'ignore))
+        (let ((result (jabber-omemo--decrypt-stanza 'fake-jc stanza parsed)))
+          (should (equal (caddr (assq 'body (cddr result)))
+                         "legacy 16-byte iv")))))))
 
 (ert-deftest jabber-test-omemo-message-fresh-recovery-owns-ciphertext ()
   "Encrypted sends survive reset and two bind losses without reencryption."

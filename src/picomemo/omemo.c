@@ -16,14 +16,24 @@
  * PERFORMANCE OF THIS SOFTWARE.
  */
 
-#ifdef __linux__
-#include <sys/random.h>
-#endif
-#if defined(__ANDROID__)
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+#define HAVE_ARC4RANDOM_BUF
+#elif defined(__ANDROID__)
+#define HAVE_GETRANDOM
+#include <errno.h>
 #include <unistd.h>
 #include <sys/syscall.h>
 #define getrandom(buf,buflen,flags) syscall(SYS_getrandom,buf,buflen,flags)
+#elif defined(__linux__)
+#define HAVE_GETRANDOM
+#include <errno.h>
+#include <sys/random.h>
+#elif defined(__EMSCRIPTEN__)
+#define HAVE_GETENTROPY
+#include <unistd.h>
 #endif
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -92,6 +102,8 @@ enum {
 
 #define SerLen sizeof(omemoSerializedKey)
 
+#define MAXSKIP_GUARDRAIL 1000
+
 static omemoLoadMessageKeyCallback  g_lmkcb;
 static omemoStoreMessageKeyCallback g_smkcb;
 static omemoRandomCallback          g_rndcb;
@@ -115,13 +127,24 @@ int WEAK omemoStoreMessageKey(struct omemoSession *s,
                               const struct omemoMessageKey *sk,
                               uint64_t n) {
   if (g_smkcb) return g_smkcb(s, sk, n);
+  if (n > MAXSKIP_GUARDRAIL)
+    return OMEMO_EUSER;
   return 0;
 }
 
 int WEAK omemoRandom(void *p, size_t n) {
   if (g_rndcb) return g_rndcb(p, n);
-#ifdef __linux__
-  return getrandom(p, n, 0) == n ? 0 : OMEMO_ERANDOM;
+#ifdef HAVE_ARC4RANDOM_BUF
+  arc4random_buf(p, n);
+  return 0;
+#elif defined(HAVE_GETRANDOM)
+  ssize_t r;
+  do {
+    r = getrandom(p, n, 0);
+  } while (r < 0 && errno == EINTR);
+  return r == (ssize_t)n ? 0 : OMEMO_ERANDOM;
+#elif defined(HAVE_GETENTROPY)
+  return getentropy(p, n) ? OMEMO_ERANDOM : 0;
 #endif
   return OMEMO_ERANDOM;
 }
@@ -164,7 +187,6 @@ struct ProtobufField {
 };
 
 #define PB_REQUIRED (1 << 3)
-#define PB_REPEATED (1 << 4)
 #define PB_UINT32   0
 #define PB_LEN      2
 
@@ -226,7 +248,8 @@ static bool ParseProtobuf(const uint8_t *s, size_t n,
   uint32_t found = 0;
   uint32_t fixed[16];
   ASSERT(nfields <= 16);
-  // Preserve schema constraints separately from parsed repeated values.
+  // Take the fixed sizes before parsing: a repeated field leaves its last
+  // length in .v, and the next occurrence need not match it.
   for (int i = 0; i < nfields; i++)
     fixed[i] = fields[i].v;
   while (s < e) {
@@ -241,10 +264,8 @@ static bool ParseProtobuf(const uint8_t *s, size_t n,
     found |= 1 << id;
     if (!(s = ParseVarInt(s, e, &v)))
       return true;
-    // Repeated entries may vary in length; other duplicate checks stay intact.
-    uint32_t expected = (fields[id].type & PB_REPEATED)
-                            ? fixed[id] : fields[id].v;
-    if (expected && v != expected)
+    // If field is fixed size, enforce it
+    if (fixed[id] && v != fixed[id])
       return true;
     fields[id].v = v;
     if (type == PB_LEN) {
@@ -490,8 +511,7 @@ static int GenerateSignedPreKey(struct omemoSignedPreKey *spk,
 /****************************** STORE ********************************/
 
 static inline uint32_t IncrementWrapSkipZero(uint32_t n) {
-  n++;
-  return n + !n;
+  return n >= 0x7fffffff ? 1 : n + 1;
 }
 
 int omemoRefillPreKeys(struct omemoStore *store) {
@@ -771,6 +791,8 @@ int omemoInitiateSession(struct omemoSession *session,
 
 static const struct omemoPreKey *FindPreKey(const struct omemoStore *store,
                                       uint32_t pk_id) {
+  if (pk_id == 0)
+    return NULL;
   for (int i = 0; i < OMEMO_NUMPREKEYS; i++) {
     if (store->prekeys[i].id == pk_id)
       return store->prekeys + i;
@@ -892,13 +914,6 @@ static int DecryptKeyImpl(struct omemoSession *session,
 
   bool shouldstep = !!memcmp(session->state.dhr, headerdh, 32);
 
-  // We first check for maxskip, if that does not pass we should not
-  // process the message. If it does pass, we know the total capacity of
-  // the array is large enough because c >= maxskip. Then we check if
-  // the new keys fit in the remaining space. If that is not the case we
-  // return and let the user either remove the old message keys or
-  // ignore the message.
-
   omemoKey mk;
   struct omemoMessageKey mkey = {0};
   bool loadedmkey = false;
@@ -919,7 +934,7 @@ static int DecryptKeyImpl(struct omemoSession *session,
             : GetAmountSkipped(session->state.nr, headern);
     if (shouldstep) {
       TRY(SkipMessageKeys(session, headerpn, nskips));
-      nskips -= headern;
+      nskips = headern;
       TRY(DHRatchet(&session->state, headerdh));
     }
     TRY(SkipMessageKeys(session, headern, nskips));
@@ -942,7 +957,7 @@ static int DecryptKeyImpl(struct omemoSession *session,
   TRY(omemoDriverAesDecrypt(kdfout->cipher, encn, kdfout->iv,
          fields[PbMsg_ciphertext].p, tmp));
   uint8_t pad = tmp[encn - 1];
-  if (pad > 16 || pad > encn || encn - pad > *keyn)
+  if (!pad || pad > 16 || pad > encn || encn - pad > *keyn)
     return OMEMO_ECORRUPT;
   if (loadedmkey && omemoRemoveMessageKey(session, &mkey))
     return OMEMO_ESTORE;
@@ -1054,7 +1069,7 @@ int omemoHeartbeat(struct omemoSession *session,
                                 const struct omemoStore *store,
                                 struct omemoKeyMessage *msg) {
   if (!session || !store || !msg) return OMEMO_EPARAM;
-  if (session->state.nr >= 53) {
+  if (session->state.nr > 53) {
     if (session->init == SESSION_READY) {
       uint8_t empty[32] = { 0 };
       int r = omemoEncryptKey(session, msg, empty, 32);
@@ -1089,7 +1104,7 @@ int omemoDecryptMessage(uint8_t *d, size_t *olen,
     return OMEMO_ECORRUPT;
   TRY(omemoDriverAesDecrypt(kdfout->cipher, n, kdfout->iv, s, d));
   uint8_t p = d[n - 1];
-  if (p > n)
+  if (!p || p > 16)
     return OMEMO_ECORRUPT;
   memset(d + n - p, 0, p);
   *olen = n - p;
@@ -1101,11 +1116,21 @@ int omemoDecryptMessage(uint8_t *d, const uint8_t *key,
                                      const uint8_t *s, size_t n) {
   if (!d || !key || !iv || !s)
     return OMEMO_EPARAM;
-  int r = 0;
-  if (keyn < 32)
+  if (keyn != 32)
     return OMEMO_ECORRUPT;
-  TRY(omemoDriverGcmDecrypt(d, key, n, iv, key+16, keyn-16, s));
-  return r ? OMEMO_ECRYPTO : 0;
+  TRY(omemoDriverGcmDecrypt(d, key, n, iv, 12, key+16, 16, s));
+  return 0;
+}
+
+int omemoDecryptMessage16(uint8_t *d, const uint8_t *key,
+                                     size_t keyn, const uint8_t iv[16],
+                                     const uint8_t *s, size_t n) {
+  if (!d || !key || !iv || !s)
+    return OMEMO_EPARAM;
+  if (keyn != 32)
+    return OMEMO_ECORRUPT;
+  TRY(omemoDriverGcmDecrypt(d, key, n, iv, 16, key+16, 16, s));
+  return 0;
 }
 #endif
 
@@ -1137,7 +1162,7 @@ int omemoEncryptMessage(uint8_t *d, uint8_t key[32],
   int r = 0;
   if ((r = omemoRandom(key, 16)) || (r = omemoRandom(iv, 12)))
     return r;
-  return omemoDriverGcmEncrypt(d, key, n, iv, key + 16, s);
+  return omemoDriverGcmEncrypt(d, key, n, iv, 12, key + 16, s);
 }
 #endif
 
@@ -1202,7 +1227,7 @@ int omemoDeserializeStore(const uint8_t *p, size_t n,
       [10] = {PB_REQUIRED | PB_LEN, 32},
       [11] = {PB_REQUIRED | PB_LEN, 64},
       [12] = {PB_REQUIRED | PB_UINT32},
-      [13] = {PB_REPEATED | PB_LEN},
+      [13] = {/*PB_REQUIRED |*/ PB_LEN},
   };
   if (ParseProtobuf(p, n, fields, 14))
     return OMEMO_EPROTOBUF;

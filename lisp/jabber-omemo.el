@@ -226,8 +226,8 @@ all unibyte strings."
 
 (defun jabber-omemo-decrypt-message (key iv ciphertext)
   "Decrypt an OMEMO 0.3 message.
-KEY is a unibyte string (>= 32 bytes: 16 AES key + auth tag).
-IV is a 12-byte unibyte string.
+KEY is a 32-byte unibyte string (16 AES key + 16 GCM auth tag).
+IV is a 12-byte (or legacy 16-byte) unibyte string.
 CIPHERTEXT is the encrypted payload.
 Returns the plaintext as a unibyte string."
   (jabber-omemo--require-module)
@@ -1321,7 +1321,7 @@ Returns nil if no <encrypted> element."
                          (jabber-omemo--decode-base64 payload-text)))
            (parse-error (cond
                          ((not header) "Missing OMEMO header")
-                         ((not (and iv (= (length iv) 12)))
+                         ((not (and iv (memq (length iv) '(12 16))))
                           "Invalid or missing OMEMO IV")
                          ((and has-payload (not payload))
                           "Invalid OMEMO payload base64")))

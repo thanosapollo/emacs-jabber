@@ -11,8 +11,8 @@
 static int fail_cbc;
 static uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
 
-/* picomemo's weak omemoRandom only supports Linux; give standalone C tests
- * a deterministic callback so native-check runs on macOS and BSD too. */
+/* Use a deterministic RNG callback so standalone C tests are reproducible
+ * across platforms. */
 static int test_random(void *p, size_t n) {
   uint8_t *out = p;
   for (size_t i = 0; i < n; i++) {
@@ -94,11 +94,38 @@ static void store_roundtrip(void) {
   free(blob);
 }
 
+static void gcm16_and_corrupt(void) {
+  static const uint8_t pt[] = "legacy 16-byte iv";
+  const size_t n = sizeof(pt) - 1;
+  uint8_t key[32], iv[16], ct[32], out[32], zeros[32] = {0};
+  for (size_t i = 0; i < 16; i++) {
+    key[i] = (uint8_t)i;
+    iv[i] = (uint8_t)(16 + i);
+  }
+  assert(!omemoDriverGcmEncrypt(ct, key, n, iv, 16, key + 16, pt));
+  memset(out, 0xa5, sizeof out);
+  assert(!omemoDecryptMessage16(out, key, sizeof key, iv, ct, n));
+  assert(!memcmp(out, pt, n));
+  /* A tampered tag must report OMEMO_ECORRUPT and wipe output. */
+  key[31] ^= 1;
+  memset(out, 0xa5, sizeof out);
+  assert(omemoDecryptMessage16(out, key, sizeof key, iv, ct, n) == OMEMO_ECORRUPT);
+  assert(!memcmp(out, zeros, n));
+  /* Same contract for 12-byte IV messages. */
+  assert(!omemoEncryptMessage(ct, key, iv, pt, n));
+  key[31] ^= 1;
+  memset(out, 0xa5, sizeof out);
+  assert(omemoDecryptMessage(out, key, sizeof key, iv, ct, n) == OMEMO_ECORRUPT);
+  assert(!memcmp(out, zeros, n));
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   omemoSetCallbacks(NULL, NULL, test_random);
   if (!strcmp(argv[1], "encrypt"))
     encrypt_failure();
+  else if (!strcmp(argv[1], "gcm16"))
+    gcm16_and_corrupt();
   else {
     assert(!strcmp(argv[1], "store"));
     store_roundtrip();

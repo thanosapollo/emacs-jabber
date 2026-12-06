@@ -1,22 +1,22 @@
 picomemo vendored source
 
 Repository: https://github.com/mierenhoop/picomemo
-Commit: b156667e922a8c518746629719e4348b6a46d84d
-Version: 1.2.0-5-gb156667
+Commit: 835d8277108b96c691fb6a992512f37315cb52d7
+Version: 1.3.1
 Vendored files: omemo.c, omemo.h, hacl.c, driver.h, mbedtls.c, openssl.c, LICENSE
 
 This tree intentionally keeps only the files needed to build the
 emacs-jabber OMEMO native module with the HACL* crypto driver and either
-the Mbed TLS or OpenSSL 3 driver.
+the OpenSSL 3 (default) or Mbed TLS driver.
 
 Licensing:
 - omemo.c, omemo.h, driver.h, mbedtls.c, openssl.c: ISC (see LICENSE).
 - hacl.c: Apache-2.0 / MIT (INRIA and Microsoft Corporation; see header in hacl.c).
 
-Local patches on top of upstream commit b156667e922a8c518746629719e4348b6a46d84d:
-- ff30a2c: Android getrandom compilation fix.
-- 66a5ed5: Transactional skipped-key consumption in omemoRemoveMessageKey.
-- ff43627: Protobuf varint and bounds hardening during session deserialization.
-- 1e514e3: Wipe/free Mbed TLS AES contexts on release.
-- 2b83302: Propagate CBC encryption failures and preserve refilled store serialization.
-- openssl.c INT_MAX length checks before casting size_t to int in EVP_*Update.
+Local patches on top of upstream 1.3.1 (835d8277108b96c691fb6a992512f37315cb52d7):
+- Portable weak omemoRandom fallback (getrandom on Linux/Android, arc4random_buf on BSD/macOS).
+- Transactional skipped-key consumption in omemoRemoveMessageKey (66a5ed5).
+- Protobuf varint fifth-byte check and PB_LEN bounds checks (ff43627).
+- Wipe/free Mbed TLS AES contexts on release (1e514e3).
+- Propagate CBC encryption failures from EncryptKeyImpl (2b83302).
+- openssl.c INT_MAX length checks before casting size_t to int (fa1e667).

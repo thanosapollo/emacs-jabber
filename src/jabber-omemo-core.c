@@ -722,66 +722,81 @@ F_encrypt_message(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
 
 /*  jabber-omemo--decrypt-message  */
 
+static int
+extract_message_iv(emacs_env *env, emacs_value arg,
+                   uint8_t iv[17], size_t *ivlen)
+{
+    ptrdiff_t raw = 0;
+    copy_string_contents(env, arg, NULL, &raw);
+    if (env->non_local_exit_check(env))
+        return -1;
+    if (raw != 13 && raw != 17) {
+        signal_error(env, OMEMO_EPARAM, "message IV must be 12 or 16 bytes");
+        return -1;
+    }
+    if (extract_unibyte(env, arg, iv, 17, ivlen))
+        return -1;
+    if (*ivlen != 12 && *ivlen != 16) {
+        signal_error(env, OMEMO_EPARAM, "message IV must be 12 or 16 bytes");
+        return -1;
+    }
+    return 0;
+}
+
 static emacs_value
 F_decrypt_message(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
                   void *data)
 {
     (void)nargs; (void)data;
 
-    /* Extract key (32 bytes) */
-    uint8_t key[33];
+    uint8_t key[33] = {0};
+    uint8_t iv[17] = {0};
+    uint8_t *ciphertext = NULL;
+    uint8_t *plaintext = NULL;
+    size_t ivlen = 0, ctlen = 0;
+    emacs_value result = Qnil_v;
+
     if (extract_exact_unibyte(env, args[0], key, 32,
-                              "message key must be exactly 32 bytes"))
-        return Qnil_v;
+                              "message key must be exactly 32 bytes") ||
+        extract_message_iv(env, args[1], iv, &ivlen))
+        goto out;
 
-    /* Extract IV (12 bytes) */
-    uint8_t iv[13];
-    if (extract_exact_unibyte(env, args[1], iv, 12,
-                              "message IV must be exactly 12 bytes"))
-        return Qnil_v;
-
-    /* Extract ciphertext */
     ptrdiff_t ctlen_raw = 0;
     copy_string_contents(env, args[2], NULL, &ctlen_raw);
     if (env->non_local_exit_check(env))
-        return Qnil_v;
-
-    uint8_t *ciphertext = malloc((size_t)ctlen_raw);
+        goto out;
+    ciphertext = malloc((size_t)ctlen_raw);
     if (!ciphertext) {
-        secure_zero(key, sizeof key);
         signal_error(env, -1, "malloc failed");
-        return Qnil_v;
+        goto out;
     }
     copy_string_contents(env, args[2], (char *)ciphertext, &ctlen_raw);
-    if (env->non_local_exit_check(env)) {
-        secure_zero(key, sizeof key);
-        free(ciphertext);
-        return Qnil_v;
-    }
-    size_t ctlen = (size_t)(ctlen_raw - 1);
+    if (env->non_local_exit_check(env))
+        goto out;
+    ctlen = (size_t)(ctlen_raw - 1);
 
-    uint8_t *plaintext = malloc(ctlen ? ctlen : 1);
+    plaintext = malloc(ctlen ? ctlen : 1);
     if (!plaintext) {
-        secure_zero(key, sizeof key);
-        free(ciphertext);
         signal_error(env, -1, "malloc failed");
-        return Qnil_v;
+        goto out;
     }
 
-    int rc = omemoDecryptMessage(plaintext, key, 32, iv, ciphertext,
-                                 ctlen);
-    secure_zero(key, sizeof key);
-    free(ciphertext);
+    int rc = (ivlen == 16)
+        ? omemoDecryptMessage16(plaintext, key, 32, iv, ciphertext, ctlen)
+        : omemoDecryptMessage(plaintext, key, 32, iv, ciphertext, ctlen);
     if (rc) {
+        signal_error(env, rc, "omemoDecryptMessage failed");
+        goto out;
+    }
+    result = make_unibyte(env, plaintext, ctlen);
+
+out:
+    secure_zero(key, sizeof key);
+    if (plaintext) {
         secure_zero(plaintext, ctlen);
         free(plaintext);
-        signal_error(env, rc, "omemoDecryptMessage failed");
-        return Qnil_v;
     }
-
-    emacs_value result = make_unibyte(env, plaintext, ctlen);
-    secure_zero(plaintext, ctlen);
-    free(plaintext);
+    free(ciphertext);
     return result;
 }
 
@@ -1753,8 +1768,8 @@ emacs_module_init(struct emacs_runtime *runtime)
 
     DEFUN("jabber-omemo--decrypt-message", F_decrypt_message, 3, 3,
           "Decrypt an OMEMO 0.3 message.\n"
-          "KEY is a unibyte string (>= 32 bytes: 16 AES + auth tag).\n"
-          "IV is a 12-byte unibyte string.\n"
+          "KEY is a 32-byte unibyte string (16 AES key + 16 GCM auth tag).\n"
+          "IV is a 12-byte (or legacy 16-byte) unibyte string.\n"
           "CIPHERTEXT is the encrypted payload.\n"
           "Returns the plaintext as a unibyte string.");
 
