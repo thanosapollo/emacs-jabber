@@ -2129,6 +2129,7 @@ entry with JC=nil."
         (let ((buffer (current-buffer))
               (jabber-bookmarks (make-hash-table :test #'equal))
               publications callbacks opened created interrupted)
+          (puthash (jabber-connection-bare-jid jc) t jabber-bookmarks)
           (cl-labels
               ((interrupt (where)
                  (when (and (eq phase where) (not interrupted))
@@ -2850,11 +2851,13 @@ entry with JC=nil."
       (jabber-test-muc-with-native-room
         (let ((jabber-bookmarks (make-hash-table :test #'equal))
               (jabber-bookmarks--legacy-accounts (make-hash-table :test #'equal))
+              (jabber-bookmarks--legacy-queues (make-hash-table :test #'equal))
               (jabber-muc-disable-disco-check t)
               (send (symbol-function 'jabber-send-sexp))
               (create (symbol-function 'jabber-muc-create-buffer))
               (switch (symbol-function 'switch-to-buffer))
               callbacks storage interrupted)
+          (puthash (jabber-connection-bare-jid jc) t jabber-bookmarks)
           (puthash (jabber-connection-bare-jid jc) t jabber-bookmarks--legacy-accounts)
           (cl-labels ((interrupt (where)
                         (when (and (eq where phase) (not interrupted))

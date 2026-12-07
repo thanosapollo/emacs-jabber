@@ -89,6 +89,43 @@ nil means bookmarks have not been retrieved yet.")
   "Set of bare JIDs whose servers only support XEP-0049 legacy bookmarks.
 Non-nil value means the account fell back to legacy on last fetch.")
 
+(defvar jabber-bookmarks--legacy-extras (make-hash-table :test 'equal)
+  "Mapping from bare JIDs to non-conference XML nodes in XEP-0049 storage.")
+
+(defvar jabber-bookmarks--pending-fetches (make-hash-table :test 'equal)
+  "In-flight bookmark fetches keyed by bare JID.
+Each value is (GENERATION . CONTINUATIONS).")
+
+(defvar jabber-bookmarks--legacy-queues (make-hash-table :test 'equal)
+  "Serialized XEP-0049 write queues keyed by bare JID.")
+
+(defvar jabber-bookmarks--generations (make-hash-table :test 'equal)
+  "Per-account mutation generation counters keyed by bare JID.")
+
+(defvar jabber-bookmarks--generation-counter 0
+  "Monotonic counter for bookmark state generations.")
+
+(defun jabber-bookmarks--generation (bare-jid)
+  "Return the current bookmark generation for BARE-JID."
+  (gethash bare-jid jabber-bookmarks--generations 0))
+
+(defun jabber-bookmarks--bump-generation (bare-jid)
+  "Advance and return the bookmark generation for BARE-JID."
+  (puthash bare-jid (cl-incf jabber-bookmarks--generation-counter)
+           jabber-bookmarks--generations))
+
+(defun jabber-bookmarks--plist-upsert (bookmarks bookmark)
+  "Return BOOKMARKS with BOOKMARK replacing any entry with the same :jid."
+  (let ((jid (plist-get bookmark :jid)))
+    (cons bookmark
+          (cl-remove-if (lambda (bm) (string= (plist-get bm :jid) jid))
+                        bookmarks))))
+
+(defun jabber-bookmarks--plist-remove (bookmarks jid)
+  "Return BOOKMARKS with any entry matching JID removed."
+  (cl-remove-if (lambda (bm) (string= (plist-get bm :jid) jid))
+                bookmarks))
+
 ;;;###autoload
 (defun jabber-get-conference-data (jc conference-jid cont &optional key)
   "Get bookmark data for CONFERENCE-JID.
@@ -178,20 +215,18 @@ Replaces any existing entry with the same :jid."
   (let* ((my-jid (jabber-connection-bare-jid jc))
          (old (let ((c (gethash my-jid jabber-bookmarks)))
                 (when (listp c) c)))
-         (jid (plist-get bookmark :jid))
-         (new (cons bookmark
-                    (cl-remove-if (lambda (bm) (string= (plist-get bm :jid) jid))
-                                  old))))
-    (puthash my-jid new jabber-bookmarks)))
+         (new (jabber-bookmarks--plist-upsert old bookmark)))
+    (puthash my-jid new jabber-bookmarks)
+    (jabber-bookmarks--bump-generation my-jid)))
 
 (defun jabber-bookmarks2--remove-from-cache (jc jid)
   "Remove the bookmark for JID from the cache for JC."
   (let* ((my-jid (jabber-connection-bare-jid jc))
          (old (let ((c (gethash my-jid jabber-bookmarks)))
                 (when (listp c) c)))
-         (new (cl-remove-if (lambda (bm) (string= (plist-get bm :jid) jid))
-                            old)))
-    (puthash my-jid (or new t) jabber-bookmarks)))
+         (new (jabber-bookmarks--plist-remove old jid)))
+    (puthash my-jid (or new t) jabber-bookmarks)
+    (jabber-bookmarks--bump-generation my-jid)))
 
 (defun jabber-bookmarks2--maybe-join (jc bookmark)
   "Join the room in BOOKMARK on JC if autojoin is set and not already joined."
@@ -259,68 +294,127 @@ If REFRESH is non-nil, always fetch from server and re-detect protocol."
   "Detect bookmark protocol on JC via disco and fetch via CONT.
 Query bare JID for the `#compat' feature.  If present, use XEP-0402
 PubSub; otherwise fall back to XEP-0049 Private XML Storage.
-When REFRESH is non-nil, re-run disco detection."
-  (if (and (not refresh) (jabber-bookmarks--legacy-p jc))
-      (jabber-bookmarks--get-legacy jc cont)
-    (jabber-disco-get-info
-     jc (jabber-connection-bare-jid jc) nil
-     (lambda (jc _closure result)
-       (if (and (listp result)
-                (not (eq (car result) 'error))
-                (member jabber-bookmarks2-compat-xmlns (cadr result)))
-           (jabber-bookmarks2--fetch jc cont)
-         (jabber-bookmarks--get-legacy jc cont)))
-     nil)))
+When REFRESH is non-nil, re-run disco detection.
+Concurrent fetches for the same account generation coalesce."
+  (let* ((my-jid (jabber-connection-bare-jid jc))
+         (start-gen (jabber-bookmarks--generation my-jid))
+         (pending (gethash my-jid jabber-bookmarks--pending-fetches)))
+    (if (and pending (eql (car pending) start-gen))
+        (setcdr pending (append (cdr pending) (list cont)))
+      (let* ((entry (list start-gen cont))
+             (deliver
+              (lambda (jc bookmarks)
+                (when (eq (gethash my-jid jabber-bookmarks--pending-fetches)
+                          entry)
+                  (remhash my-jid jabber-bookmarks--pending-fetches))
+                (let ((result
+                       (if (eql start-gen
+                                (jabber-bookmarks--generation my-jid))
+                           bookmarks
+                         (let ((c (gethash my-jid jabber-bookmarks)))
+                           (when (listp c) c)))))
+                  (dolist (fn (cdr entry))
+                    (funcall fn jc result))))))
+        (puthash my-jid entry jabber-bookmarks--pending-fetches)
+        (if (and (not refresh) (jabber-bookmarks--legacy-p jc))
+            (jabber-bookmarks--get-legacy jc deliver start-gen)
+          (jabber-disco-get-info
+           jc my-jid nil
+           (lambda (jc _closure result)
+             (if (and (listp result)
+                      (not (eq (car result) 'error))
+                      (member jabber-bookmarks2-compat-xmlns (cadr result)))
+                 (jabber-bookmarks2--fetch jc deliver start-gen)
+               (jabber-bookmarks--get-legacy jc deliver start-gen)))
+           nil))))))
 
-(defun jabber-bookmarks2--fetch (jc cont)
+(defun jabber-bookmarks2--fetch (jc cont &optional fetch-gen)
   "Fetch bookmarks for JC via XEP-0402 PubSub.
 CONT is called with JC and the bookmark plist list.
-Falls back to legacy on PubSub error."
+FETCH-GEN, when non-nil, guards cache writes against stale replies.
+An `item-not-found' error means the node has no items yet; other
+errors fall back to legacy."
   (jabber-pubsub-request
    jc nil jabber-bookmarks2-xmlns
    (lambda (jc xml-data _closure)
-     (jabber-bookmarks2--handle-fetch jc xml-data cont))
-   (lambda (jc _xml-data _closure)
-     (message "jabber-bookmarks: PubSub fetch error, falling back to legacy")
-     (jabber-bookmarks--get-legacy jc cont))))
+     (jabber-bookmarks2--handle-fetch jc xml-data cont fetch-gen))
+   (lambda (jc xml-data _closure)
+     (if (jabber-xml-get-children (jabber-iq-error xml-data) 'item-not-found)
+         (jabber-bookmarks2--handle-fetch jc nil cont fetch-gen)
+       (message "jabber-bookmarks: PubSub fetch error, falling back to legacy")
+       (jabber-bookmarks--get-legacy jc cont fetch-gen)))))
 
-(defun jabber-bookmarks2--handle-fetch (jc xml-data cont)
+(defun jabber-bookmarks2--handle-fetch (jc xml-data cont &optional fetch-gen)
   "Process a PubSub items response XML-DATA for XEP-0402 bookmarks on JC.
-Parses items, updates cache, and calls CONT with the plist list."
-  (let* ((pubsub (car (jabber-xml-get-children xml-data 'pubsub)))
+Parses items, updates cache when FETCH-GEN is current, and calls CONT."
+  (let* ((my-jid (jabber-connection-bare-jid jc))
+         (pubsub (car (jabber-xml-get-children xml-data 'pubsub)))
          (items-node (car (jabber-xml-get-children pubsub 'items)))
          (items (jabber-xml-get-children items-node 'item))
          (plists (delq nil (mapcar #'jabber-bookmarks2--parse-item items)))
          (value (or plists t)))
-    (remhash (jabber-connection-bare-jid jc) jabber-bookmarks--legacy-accounts)
-    (puthash (jabber-connection-bare-jid jc) value jabber-bookmarks)
-    (funcall cont jc (when (listp value) value))))
+    (when (or (null fetch-gen)
+              (eql fetch-gen (jabber-bookmarks--generation my-jid)))
+      (remhash my-jid jabber-bookmarks--legacy-accounts)
+      (remhash my-jid jabber-bookmarks--legacy-extras)
+      (puthash my-jid value jabber-bookmarks))
+    (funcall cont jc (let ((c (gethash my-jid jabber-bookmarks)))
+                       (when (listp c) c)))))
 
-(defun jabber-bookmarks--get-legacy (jc cont)
+(defun jabber-bookmarks--get-legacy (jc cont &optional fetch-gen)
   "Fetch bookmarks for JC via XEP-0049 Private XML Storage (legacy fallback).
-Parses conference elements to plists and calls CONT."
+Parses conference elements to plists and calls CONT.
+FETCH-GEN, when non-nil, guards cache writes against stale replies."
   (jabber-private-get jc 'storage jabber-bookmarks-xmlns
                       (lambda (jc result)
-                        (jabber-bookmarks--handle-legacy jc result cont))
+                        (jabber-bookmarks--handle-legacy
+                         jc result cont fetch-gen))
                       (lambda (jc _result)
                         (message "jabber-bookmarks: legacy fetch failed for %s"
                                  (jabber-connection-bare-jid jc))
                         (funcall cont jc nil))))
 
-(defun jabber-bookmarks--handle-legacy (jc result cont)
+(defun jabber-bookmarks--handle-legacy (jc result cont &optional fetch-gen)
   "Process an XEP-0049 storage RESULT for JC.
-Parse conference elements into plists, update cache, then call CONT."
-  (let* ((children (when (eq (jabber-xml-node-name result) 'storage)
+Parse conference elements into plists, preserve non-conference
+children, update cache when FETCH-GEN is current, then call CONT."
+  (let* ((my-jid (jabber-connection-bare-jid jc))
+         (children (when (eq (jabber-xml-node-name result) 'storage)
                      (jabber-xml-node-children result)))
          (plists (delq nil (mapcar (lambda (node)
                                      (when (eq (jabber-xml-node-name node)
                                                'conference)
                                        (jabber-parse-conference-bookmark node)))
                                    children)))
+         (extras (cl-remove-if-not (lambda (node)
+                                     (and (listp node)
+                                          (not (eq (jabber-xml-node-name node)
+                                                   'conference))))
+                                   children))
          (value (or plists t)))
-    (puthash (jabber-connection-bare-jid jc) t jabber-bookmarks--legacy-accounts)
-    (puthash (jabber-connection-bare-jid jc) value jabber-bookmarks)
-    (funcall cont jc (when (listp value) value))))
+    (when (or (null fetch-gen)
+              (eql fetch-gen (jabber-bookmarks--generation my-jid)))
+      (puthash my-jid t jabber-bookmarks--legacy-accounts)
+      (if extras
+          (puthash my-jid extras jabber-bookmarks--legacy-extras)
+        (remhash my-jid jabber-bookmarks--legacy-extras))
+      (puthash my-jid value jabber-bookmarks))
+    (funcall cont jc (let ((c (gethash my-jid jabber-bookmarks)))
+                       (when (listp c) c)))))
+
+(defun jabber-bookmarks--ensure-ready (jc callback &optional on-error)
+  "Ensure bookmarks and protocol are loaded for JC, then call CALLBACK.
+CALLBACK is called with JC once the cache is populated.
+If fetching fails, call ON-ERROR with JC when non-nil."
+  (if (jabber-get-bookmarks-from-cache jc)
+      (funcall callback jc)
+    (jabber-get-bookmarks
+     jc
+     (lambda (jc _bookmarks)
+       (if (jabber-get-bookmarks-from-cache jc)
+           (funcall callback jc)
+         (when on-error
+           (funcall on-error jc)))))))
 
 ;;;###autoload
 (defun jabber-get-bookmarks-from-cache (jc)
@@ -332,14 +426,6 @@ return nil."
 (defun jabber-bookmarks--legacy-p (jc)
   "Return non-nil when JC is on legacy XEP-0049 bookmarks."
   (gethash (jabber-connection-bare-jid jc) jabber-bookmarks--legacy-accounts))
-
-(defun jabber-bookmarks--cache-snapshot (jc)
-  "Return the current bookmark cache value for JC."
-  (gethash (jabber-connection-bare-jid jc) jabber-bookmarks))
-
-(defun jabber-bookmarks--restore-cache (jc snapshot)
-  "Restore the bookmark cache for JC to SNAPSHOT."
-  (puthash (jabber-connection-bare-jid jc) snapshot jabber-bookmarks))
 
 (defun jabber-bookmarks2--publish (jc plist &optional callback error-callback)
   "Publish a single bookmark PLIST to PubSub via JC.
@@ -356,16 +442,47 @@ CALLBACK and ERROR-CALLBACK follow `jabber-send-iq' conventions."
   (jabber-pubsub-retract jc nil jabber-bookmarks2-xmlns room-jid
                          t callback error-callback))
 
-(defun jabber-bookmarks--save-all (jc callback)
-  "Write the full bookmark cache for JC via XEP-0049 Private XML Storage.
-CALLBACK is called with JC, nil, and success flag (t or nil)."
+(defun jabber-bookmarks--legacy-mutate (jc transform on-success on-failure)
+  "Enqueue a serialized XEP-0049 bookmark mutation on JC.
+TRANSFORM receives the current bookmark list and returns the new list.
+ON-SUCCESS and ON-FAILURE are called with JC."
   (let* ((my-jid (jabber-connection-bare-jid jc))
-         (bookmarks (let ((c (gethash my-jid jabber-bookmarks)))
-                      (when (listp c) c))))
-    (jabber-bookmarks--set-legacy
-     jc bookmarks
-     (lambda (jc _xml success)
-       (funcall callback jc nil success)))))
+         (op (list jc transform on-success on-failure))
+         (queue (gethash my-jid jabber-bookmarks--legacy-queues)))
+    (if queue
+        (puthash my-jid (append queue (list op))
+                 jabber-bookmarks--legacy-queues)
+      (puthash my-jid (list op) jabber-bookmarks--legacy-queues)
+      (jabber-bookmarks--legacy-run-next my-jid))))
+
+(defun jabber-bookmarks--legacy-run-next (my-jid)
+  "Execute the head mutation in `jabber-bookmarks--legacy-queues' for MY-JID."
+  (when-let* ((queue (gethash my-jid jabber-bookmarks--legacy-queues))
+              (op (car queue)))
+    (pcase-let ((`(,jc ,transform ,on-success ,on-failure) op))
+      (let* ((current (let ((c (gethash my-jid jabber-bookmarks)))
+                        (when (listp c) c)))
+             (next (funcall transform current)))
+        (jabber-bookmarks--bump-generation my-jid)
+        (jabber-bookmarks--set-legacy
+         jc next
+         (lambda (jc _xml success)
+           (let* ((cur-queue (gethash my-jid jabber-bookmarks--legacy-queues))
+                  (still-head (eq (car cur-queue) op))
+                  (has-next (and still-head (cdr cur-queue))))
+             (when still-head
+               (if has-next
+                   (puthash my-jid has-next jabber-bookmarks--legacy-queues)
+                 (remhash my-jid jabber-bookmarks--legacy-queues)))
+             (if (and success still-head)
+                 (progn
+                   (puthash my-jid (or next t) jabber-bookmarks)
+                   (jabber-bookmarks--bump-generation my-jid)
+                   (when on-success (funcall on-success jc)))
+               (when (and (not success) on-failure)
+                 (funcall on-failure jc)))
+             (when has-next
+               (jabber-bookmarks--legacy-run-next my-jid)))))))))
 
 (defun jabber-set-bookmarks (jc new-bookmarks &optional callback)
   "Set bookmarks to NEW-BOOKMARKS, a list of bookmark plists.
@@ -380,12 +497,15 @@ success or failure."
   (let ((my-jid (jabber-connection-bare-jid jc)))
     (cl-labels ((finish (jc ok)
                   (when ok
-                    (puthash my-jid (or new-bookmarks t) jabber-bookmarks))
+                    (puthash my-jid (or new-bookmarks t) jabber-bookmarks)
+                    (jabber-bookmarks--bump-generation my-jid))
                   (funcall callback jc ok))
                 (write-legacy ()
-                  (jabber-bookmarks--set-legacy
-                   jc new-bookmarks
-                   (lambda (jc _xml ok) (finish jc ok)))))
+                  (jabber-bookmarks--legacy-mutate
+                   jc
+                   (lambda (_current) new-bookmarks)
+                   (lambda (jc) (funcall callback jc t))
+                   (lambda (jc) (funcall callback jc nil)))))
       (if (jabber-bookmarks--legacy-p jc)
           (write-legacy)
         (let* ((old (let ((c (gethash my-jid jabber-bookmarks)))
@@ -397,6 +517,7 @@ success or failure."
                                               :test #'string=))
                (pending (+ (length new-bookmarks) (length to-retract)))
                (failed nil))
+          (jabber-bookmarks--bump-generation my-jid)
           (cl-flet ((settle (failure)
                       (when failure (setq failed t))
                       (when (zerop (cl-decf pending))
@@ -416,24 +537,27 @@ success or failure."
 
 (defun jabber-bookmarks--set-legacy (jc bookmarks &optional callback)
   "Write BOOKMARKS via XEP-0049 Private XML Storage (legacy fallback).
-BOOKMARKS is a list of plists.  Converts to XEP-0048 XML format.
+BOOKMARKS is a list of plists.  Converts to XEP-0048 XML format,
+preserving any non-conference XML children from the last fetch.
 CALLBACK is called with JC, XML-DATA, and t on success or nil on failure."
   (unless callback (setq callback #'ignore))
-  (let ((xml-elems
-         (mapcar (lambda (bm)
-                   `(conference ((jid . ,(plist-get bm :jid))
-                                 ,@(when (plist-get bm :name)
-                                     `((name . ,(plist-get bm :name))))
-                                 (autojoin . ,(if (plist-get bm :autojoin)
-                                                  "1" "0")))
-                                ,@(when (plist-get bm :nick)
-                                    `((nick () ,(plist-get bm :nick))))
-                                ,@(when (plist-get bm :password)
-                                    `((password () ,(plist-get bm :password))))))
-                 bookmarks)))
+  (let* ((my-jid (jabber-connection-bare-jid jc))
+         (extras (gethash my-jid jabber-bookmarks--legacy-extras))
+         (xml-elems
+          (mapcar (lambda (bm)
+                    `(conference ((jid . ,(plist-get bm :jid))
+                                  ,@(when (plist-get bm :name)
+                                      `((name . ,(plist-get bm :name))))
+                                  (autojoin . ,(if (plist-get bm :autojoin)
+                                                   "1" "0")))
+                                 ,@(when (plist-get bm :nick)
+                                     `((nick () ,(plist-get bm :nick))))
+                                 ,@(when (plist-get bm :password)
+                                     `((password () ,(plist-get bm :password))))))
+                  bookmarks)))
     (jabber-private-set
      jc
-     `(storage ((xmlns . ,jabber-bookmarks-xmlns)) ,@xml-elems)
+     `(storage ((xmlns . ,jabber-bookmarks-xmlns)) ,@xml-elems ,@extras)
      callback t
      (lambda (jc xml-data _closure)
        (message "jabber-bookmarks: legacy write failed for %s"
@@ -566,63 +690,75 @@ JC is the Jabber connection."
   "Bookmark JID with NICK if `jabber-bookmarks-auto-add' is enabled.
 Does nothing if JID is already bookmarked.  JC is the connection."
   (when jabber-bookmarks-auto-add
-    (let ((cache (jabber-get-bookmarks-from-cache jc)))
-      (unless (and (listp cache)
-                   (cl-find jid cache
-                            :key (lambda (bm) (plist-get bm :jid))
-                            :test #'string=))
-        (jabber-bookmarks--publish-one jc jid nick)))))
+    (jabber-bookmarks--ensure-ready
+     jc
+     (lambda (jc)
+       (let ((cache (jabber-get-bookmarks-from-cache jc)))
+         (unless (and (listp cache)
+                      (cl-find jid cache
+                               :key (lambda (bm) (plist-get bm :jid))
+                               :test #'string=))
+           (jabber-bookmarks--publish-one jc jid nick)))))))
 
 (defun jabber-bookmarks--publish-one (jc jid &optional nick)
   "Publish a bookmark for JID via JC.
 NICK, if non-nil, is stored in the bookmark."
-  (let ((plist (list :jid jid :autojoin t
-                     :nick (or nick (jabber-muc-nickname jid jc)))))
-    (if (jabber-bookmarks--legacy-p jc)
-        (let ((snapshot (jabber-bookmarks--cache-snapshot jc)))
-          (jabber-bookmarks2--update-cache jc plist)
-          (jabber-bookmarks--save-all
-           jc (lambda (jc _xml success)
-                (if success
-                    (progn
-                      (jabber-bookmarks2--maybe-join jc plist)
-                      (jabber-bookmarks--refresh-buffer)
-                      (message "Bookmark added: %s" jid))
-                  (jabber-bookmarks--restore-cache jc snapshot)
-                  (jabber-bookmarks--refresh-buffer)
-                  (message "Failed to add bookmark: %s" jid)))))
-      (jabber-bookmarks2--publish
-       jc plist
-       (lambda (jc _xml _closure)
-         (jabber-bookmarks2--update-cache jc plist)
-         (jabber-bookmarks2--maybe-join jc plist)
-         (jabber-bookmarks--refresh-buffer)
-         (message "Bookmark added: %s" jid))
-       (lambda (_jc _xml _closure)
-         (message "Failed to add bookmark: %s" jid))))))
+  (jabber-bookmarks--ensure-ready
+   jc
+   (lambda (jc)
+     (let* ((plist (list :jid jid :autojoin t
+                         :nick (or nick (jabber-muc-nickname jid jc))))
+            (on-success (lambda (jc)
+                          (jabber-bookmarks2--maybe-join jc plist)
+                          (jabber-bookmarks--refresh-buffer)
+                          (message "Bookmark added: %s" jid)))
+            (on-failure (lambda (_jc)
+                          (jabber-bookmarks--refresh-buffer)
+                          (message "Failed to add bookmark: %s" jid))))
+       (if (jabber-bookmarks--legacy-p jc)
+           (jabber-bookmarks--legacy-mutate
+            jc
+            (lambda (bookmarks)
+              (jabber-bookmarks--plist-upsert bookmarks plist))
+            on-success on-failure)
+         (jabber-bookmarks--bump-generation (jabber-connection-bare-jid jc))
+         (jabber-bookmarks2--publish
+          jc plist
+          (lambda (jc _xml _closure)
+            (jabber-bookmarks2--update-cache jc plist)
+            (funcall on-success jc))
+          (lambda (jc _xml _closure)
+            (funcall on-failure jc))))))
+   (lambda (_jc)
+     (message "Failed to add bookmark: %s" jid))))
 
 (defun jabber-bookmarks--retract-one (jc jid)
   "Remove bookmark for JID via JC."
-  (if (jabber-bookmarks--legacy-p jc)
-      (let ((snapshot (jabber-bookmarks--cache-snapshot jc)))
-        (jabber-bookmarks2--remove-from-cache jc jid)
-        (jabber-bookmarks--save-all
-         jc (lambda (_jc _xml success)
-              (if success
-                  (progn
-                    (jabber-bookmarks--refresh-buffer)
-                    (message "Bookmark removed: %s" jid))
-                (jabber-bookmarks--restore-cache jc snapshot)
-                (jabber-bookmarks--refresh-buffer)
-                (message "Failed to remove bookmark: %s" jid)))))
-    (jabber-bookmarks2--retract
-     jc jid
-     (lambda (_jc _xml _closure)
-       (jabber-bookmarks2--remove-from-cache jc jid)
-       (jabber-bookmarks--refresh-buffer)
-       (message "Bookmark removed: %s" jid))
-     (lambda (_jc _xml _closure)
-       (message "Failed to remove bookmark: %s" jid)))))
+  (jabber-bookmarks--ensure-ready
+   jc
+   (lambda (jc)
+     (let ((on-success (lambda (_jc)
+                         (jabber-bookmarks--refresh-buffer)
+                         (message "Bookmark removed: %s" jid)))
+           (on-failure (lambda (_jc)
+                         (jabber-bookmarks--refresh-buffer)
+                         (message "Failed to remove bookmark: %s" jid))))
+       (if (jabber-bookmarks--legacy-p jc)
+           (jabber-bookmarks--legacy-mutate
+            jc
+            (lambda (bookmarks)
+              (jabber-bookmarks--plist-remove bookmarks jid))
+            on-success on-failure)
+         (jabber-bookmarks--bump-generation (jabber-connection-bare-jid jc))
+         (jabber-bookmarks2--retract
+          jc jid
+          (lambda (jc _xml _closure)
+            (jabber-bookmarks2--remove-from-cache jc jid)
+            (funcall on-success jc))
+          (lambda (jc _xml _closure)
+            (funcall on-failure jc))))))
+   (lambda (_jc)
+     (message "Failed to remove bookmark: %s" jid))))
 
 (defun jabber-bookmarks-delete ()
   "Delete the bookmark at point."
@@ -648,24 +784,24 @@ NICK, if non-nil, is stored in the bookmark."
                            (jabber-bookmarks2--maybe-leave jc jid))
                          (jabber-bookmarks--refresh-buffer)
                          (message "%s autojoin %s" jid
-                                  (if new-autojoin "on" "off")))))
+                                  (if new-autojoin "on" "off"))))
+           (on-failure (lambda (_jc)
+                         (jabber-bookmarks--refresh-buffer)
+                         (message "Failed to toggle autojoin for %s" jid))))
       (if (jabber-bookmarks--legacy-p jc)
-          (let ((snapshot (jabber-bookmarks--cache-snapshot jc)))
-            (jabber-bookmarks2--update-cache jc new-plist)
-            (jabber-bookmarks--save-all
-             jc (lambda (jc _xml success)
-                  (if success
-                      (funcall on-success jc)
-                    (jabber-bookmarks--restore-cache jc snapshot)
-                    (jabber-bookmarks--refresh-buffer)
-                    (message "Failed to toggle autojoin for %s" jid)))))
+          (jabber-bookmarks--legacy-mutate
+           jc
+           (lambda (bookmarks)
+             (jabber-bookmarks--plist-upsert bookmarks new-plist))
+           on-success on-failure)
+        (jabber-bookmarks--bump-generation (jabber-connection-bare-jid jc))
         (jabber-bookmarks2--publish
          jc new-plist
          (lambda (jc _xml _closure)
            (jabber-bookmarks2--update-cache jc new-plist)
            (funcall on-success jc))
-         (lambda (_jc _xml _closure)
-           (message "Failed to toggle autojoin for %s" jid)))))))
+         (lambda (jc _xml _closure)
+           (funcall on-failure jc)))))))
 
 (defun jabber-bookmarks--refresh-buffer ()
   "Refresh the bookmarks buffer if it exists."
@@ -702,27 +838,27 @@ NICK, if non-nil, is stored in the bookmark."
            (new-plist (plist-put (copy-sequence bm) key new-val))
            (jc jabber-buffer-connection)
            (jid (plist-get bm :jid))
-           (on-success (lambda ()
+           (on-success (lambda (_jc)
                          (jabber-bookmarks--refresh-buffer)
                          (message "%s %s set to %s" jid prompt
-                                  (or new-val "(empty)")))))
+                                  (or new-val "(empty)"))))
+           (on-failure (lambda (_jc)
+                         (jabber-bookmarks--refresh-buffer)
+                         (message "Failed to set %s for %s" prompt jid))))
       (if (jabber-bookmarks--legacy-p jc)
-          (let ((snapshot (jabber-bookmarks--cache-snapshot jc)))
-            (jabber-bookmarks2--update-cache jc new-plist)
-            (jabber-bookmarks--save-all
-             jc (lambda (_jc _xml success)
-                  (if success
-                      (funcall on-success)
-                    (jabber-bookmarks--restore-cache jc snapshot)
-                    (jabber-bookmarks--refresh-buffer)
-                    (message "Failed to set %s for %s" prompt jid)))))
+          (jabber-bookmarks--legacy-mutate
+           jc
+           (lambda (bookmarks)
+             (jabber-bookmarks--plist-upsert bookmarks new-plist))
+           on-success on-failure)
+        (jabber-bookmarks--bump-generation (jabber-connection-bare-jid jc))
         (jabber-bookmarks2--publish
          jc new-plist
-         (lambda (_jc _xml _closure)
+         (lambda (jc _xml _closure)
            (jabber-bookmarks2--update-cache jc new-plist)
-           (funcall on-success))
-         (lambda (_jc _xml _closure)
-           (message "Failed to set %s for %s" prompt jid)))))))
+           (funcall on-success jc))
+         (lambda (jc _xml _closure)
+           (funcall on-failure jc)))))))
 
 (defun jabber-bookmarks-edit ()
   "Edit bookmark at point."
@@ -736,12 +872,28 @@ NICK, if non-nil, is stored in the bookmark."
 
 ;;; Disconnect cleanup
 
+(defun jabber-bookmarks--reset-connection (jc)
+  "Clear bookmark caches and pending state for connection JC."
+  (let ((my-jid (jabber-connection-bare-jid jc)))
+    (remhash my-jid jabber-bookmarks)
+    (remhash my-jid jabber-bookmarks--legacy-accounts)
+    (remhash my-jid jabber-bookmarks--legacy-extras)
+    (remhash my-jid jabber-bookmarks--pending-fetches)
+    (remhash my-jid jabber-bookmarks--legacy-queues)
+    (jabber-bookmarks--bump-generation my-jid)))
+
 (defun jabber-bookmarks--on-disconnect ()
   "Pre-disconnect hook.  Clear bookmark caches."
   (clrhash jabber-bookmarks)
-  (clrhash jabber-bookmarks--legacy-accounts))
+  (clrhash jabber-bookmarks--legacy-accounts)
+  (clrhash jabber-bookmarks--legacy-extras)
+  (clrhash jabber-bookmarks--pending-fetches)
+  (clrhash jabber-bookmarks--legacy-queues)
+  (clrhash jabber-bookmarks--generations))
 
 (add-hook 'jabber-pre-disconnect-hook #'jabber-bookmarks--on-disconnect)
+(add-hook 'jabber-lifecycle-session-reset-functions
+          #'jabber-bookmarks--reset-connection)
 (add-hook 'jabber-lifecycle-session-bootstrap-functions
           #'jabber-bookmarks--prefetch 10)
 
