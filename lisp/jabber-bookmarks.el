@@ -126,6 +126,16 @@ Each value is (GENERATION . CONTINUATIONS).")
   (cl-remove-if (lambda (bm) (string= (plist-get bm :jid) jid))
                 bookmarks))
 
+(defun jabber-bookmarks--plist-set-field (bookmarks jid fallback key value)
+  "Return BOOKMARKS with KEY set to VALUE on the entry for JID.
+FALLBACK is used when JID is not present in BOOKMARKS."
+  (let* ((current (or (cl-find jid bookmarks
+                               :key (lambda (bm) (plist-get bm :jid))
+                               :test #'string=)
+                      fallback))
+         (updated (plist-put (copy-sequence current) key value)))
+    (jabber-bookmarks--plist-upsert bookmarks updated)))
+
 ;;;###autoload
 (defun jabber-get-conference-data (jc conference-jid cont &optional key)
   "Get bookmark data for CONFERENCE-JID.
@@ -240,13 +250,14 @@ Replaces any existing entry with the same :jid."
 (defun jabber-bookmarks2--maybe-leave (jc jid)
   "Leave room JID on JC if currently joined, with a status message."
   (when (jabber-muc-joined-p jid jc)
-    (let ((buf (jabber-muc-get-buffer jid)))
+    (let ((buf (jabber-muc-get-buffer jid jc)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
           (goto-char (point-max))
           (insert (propertize "\n*** Left room (bookmark removed by another client)\n"
                               'face 'shadow)))))
-    (jabber-muc-leave jc jid)))
+    (let ((jabber-bookmarks-auto-add nil))
+      (jabber-muc-leave jc jid))))
 
 (defun jabber-bookmarks2--handle-event (jc from _node items)
   "Handle PubSub event notifications for bookmarks.
@@ -474,15 +485,16 @@ ON-SUCCESS and ON-FAILURE are called with JC."
                (if has-next
                    (puthash my-jid has-next jabber-bookmarks--legacy-queues)
                  (remhash my-jid jabber-bookmarks--legacy-queues)))
-             (if (and success still-head)
-                 (progn
-                   (puthash my-jid (or next t) jabber-bookmarks)
-                   (jabber-bookmarks--bump-generation my-jid)
-                   (when on-success (funcall on-success jc)))
-               (when (and (not success) on-failure)
-                 (funcall on-failure jc)))
-             (when has-next
-               (jabber-bookmarks--legacy-run-next my-jid)))))))))
+             (unwind-protect
+                 (if (and success still-head)
+                     (progn
+                       (puthash my-jid (or next t) jabber-bookmarks)
+                       (jabber-bookmarks--bump-generation my-jid)
+                       (when on-success (funcall on-success jc)))
+                   (when (and (not success) on-failure)
+                     (funcall on-failure jc)))
+               (when has-next
+                 (jabber-bookmarks--legacy-run-next my-jid))))))))))
 
 (defun jabber-set-bookmarks (jc new-bookmarks &optional callback)
   "Set bookmarks to NEW-BOOKMARKS, a list of bookmark plists.
@@ -792,7 +804,8 @@ NICK, if non-nil, is stored in the bookmark."
           (jabber-bookmarks--legacy-mutate
            jc
            (lambda (bookmarks)
-             (jabber-bookmarks--plist-upsert bookmarks new-plist))
+             (jabber-bookmarks--plist-set-field
+              bookmarks jid bm :autojoin new-autojoin))
            on-success on-failure)
         (jabber-bookmarks--bump-generation (jabber-connection-bare-jid jc))
         (jabber-bookmarks2--publish
@@ -849,7 +862,8 @@ NICK, if non-nil, is stored in the bookmark."
           (jabber-bookmarks--legacy-mutate
            jc
            (lambda (bookmarks)
-             (jabber-bookmarks--plist-upsert bookmarks new-plist))
+             (jabber-bookmarks--plist-set-field
+              bookmarks jid bm key new-val))
            on-success on-failure)
         (jabber-bookmarks--bump-generation (jabber-connection-bare-jid jc))
         (jabber-bookmarks2--publish
