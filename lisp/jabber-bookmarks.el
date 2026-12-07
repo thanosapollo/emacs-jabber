@@ -372,45 +372,47 @@ CALLBACK is called with JC, nil, and success flag (t or nil)."
 Diffs against cache: publishes added/changed, retracts removed.
 For legacy accounts, writes via XEP-0049 Private XML Storage.
 For PubSub accounts, publishes per-item and falls back to XEP-0049
-on error.
-CALLBACK, if non-nil, is called with JC and t or nil on
+if any request fails.
+On success the cache is updated to NEW-BOOKMARKS.
+CALLBACK, if non-nil, is called once with JC and t or nil on
 success or failure."
   (unless callback (setq callback #'ignore))
-  (if (jabber-bookmarks--legacy-p jc)
-      (jabber-bookmarks--set-legacy jc new-bookmarks callback)
-    (let* ((my-jid (jabber-connection-bare-jid jc))
-           (old (let ((c (gethash my-jid jabber-bookmarks)))
-                  (when (listp c) c)))
-           (old-jids (mapcar (lambda (bm) (plist-get bm :jid)) old))
-           (new-jids (mapcar (lambda (bm) (plist-get bm :jid)) new-bookmarks))
-           (to-retract (cl-set-difference old-jids new-jids :test #'string=))
-           (pending 0)
-           (failed nil))
-      ;; Track completions
-      (cl-flet ((done (_jc _xml _closure)
-                  (cl-decf pending)
-                  (when (zerop pending)
-                    (unless failed
-                      (puthash my-jid (or new-bookmarks t) jabber-bookmarks))
-                    (funcall callback jc (not failed))))
-                (fail (_jc _xml _closure)
-                  (setq failed t)
-                  (cl-decf pending)
-                  (when (zerop pending)
-                    ;; Fall back to XEP-0049 bulk write
-                    (jabber-bookmarks--set-legacy jc new-bookmarks callback))))
-        ;; Publish each bookmark
-        (dolist (bm new-bookmarks)
-          (cl-incf pending)
-          (jabber-bookmarks2--publish jc bm #'done #'fail))
-        ;; Retract removed
-        (dolist (jid to-retract)
-          (cl-incf pending)
-          (jabber-bookmarks2--retract jc jid #'done #'fail))
-        ;; If nothing to do, succeed immediately
-        (when (zerop pending)
-          (puthash my-jid (or new-bookmarks t) jabber-bookmarks)
-          (funcall callback jc t))))))
+  (let ((my-jid (jabber-connection-bare-jid jc)))
+    (cl-labels ((finish (jc ok)
+                  (when ok
+                    (puthash my-jid (or new-bookmarks t) jabber-bookmarks))
+                  (funcall callback jc ok))
+                (write-legacy ()
+                  (jabber-bookmarks--set-legacy
+                   jc new-bookmarks
+                   (lambda (jc _xml ok) (finish jc ok)))))
+      (if (jabber-bookmarks--legacy-p jc)
+          (write-legacy)
+        (let* ((old (let ((c (gethash my-jid jabber-bookmarks)))
+                      (when (listp c) c)))
+               (old-jids (mapcar (lambda (bm) (plist-get bm :jid)) old))
+               (new-jids (mapcar (lambda (bm) (plist-get bm :jid))
+                                 new-bookmarks))
+               (to-retract (cl-set-difference old-jids new-jids
+                                              :test #'string=))
+               (pending (+ (length new-bookmarks) (length to-retract)))
+               (failed nil))
+          (cl-flet ((settle (failure)
+                      (when failure (setq failed t))
+                      (when (zerop (cl-decf pending))
+                        (if failed (write-legacy) (finish jc t)))))
+            (if (zerop pending)
+                (finish jc t)
+              (dolist (bm new-bookmarks)
+                (jabber-bookmarks2--publish
+                 jc bm
+                 (lambda (&rest _) (settle nil))
+                 (lambda (&rest _) (settle t))))
+              (dolist (jid to-retract)
+                (jabber-bookmarks2--retract
+                 jc jid
+                 (lambda (&rest _) (settle nil))
+                 (lambda (&rest _) (settle t)))))))))))
 
 (defun jabber-bookmarks--set-legacy (jc bookmarks &optional callback)
   "Write BOOKMARKS via XEP-0049 Private XML Storage (legacy fallback).
