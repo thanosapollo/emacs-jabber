@@ -1,5 +1,12 @@
 #+TITLE: Changelog
 
+* [Unreleased]
+
+** Fixes
+- =jabber-set-bookmarks= now calls its callback once with =(JC OK)= and
+  updates the bookmark cache on legacy (XEP-0049) accounts, and falls
+  back to XEP-0049 whenever any PubSub request fails, not only the last.
+
 * [0.16.0]
 #+date: 2026-12-07
 
